@@ -971,48 +971,65 @@ def set_z_value(context, obj, z):
 
 
 def set_modulate_color(obj, context, color):
-    if obj.type == "MESH":
-        if obj.active_material is None:
-            return
-        coa_material_node = None
-        node_tree = obj.active_material.node_tree
-        if node_tree != None:
-            for node in node_tree.nodes:
-                if (
-                    node.type == "GROUP"
-                    and node.node_tree is not None
-                    and node.node_tree.name == CONSTANTS.COA_NODE_GROUP_NAME
-                ):
-                    coa_material_node = node
-                    break
-        if coa_material_node != None:
-            color_input = coa_material_node.inputs.get("Modulate Color")
+    """将 Modulate Color 应用到对象的 COA 材质节点。
+
+    返回 True 表示找到 COA 材质节点（值已应用或本就一致），
+    False 表示未找到（无材质/无 COA 节点），调用方不应缓存该值。
+    """
+    if obj.type != "MESH":
+        return False
+    if obj.active_material is None:
+        return False
+    coa_material_node = None
+    node_tree = obj.active_material.node_tree
+    if node_tree != None:
+        for node in node_tree.nodes:
             if (
-                color_input is not None
-                and tuple(color_input.default_value[:3]) != tuple(color)
+                node.type == "GROUP"
+                and node.node_tree is not None
+                and node.node_tree.name == CONSTANTS.COA_NODE_GROUP_NAME
             ):
-                color_input.default_value[:3] = color
+                coa_material_node = node
+                break
+    if coa_material_node is None:
+        return False
+    color_input = coa_material_node.inputs.get("Modulate Color")
+    if color_input is None:
+        return False
+    if tuple(color_input.default_value[:3]) != tuple(color):
+        color_input.default_value[:3] = color
+    return True
 
 
 def set_alpha(obj, context, alpha):
-    if obj.type == "MESH":
-        if obj.active_material is None:
-            return
-        coa_material_node = None
-        node_tree = obj.active_material.node_tree
-        if node_tree != None:
-            for node in node_tree.nodes:
-                if (
-                    node.type == "GROUP"
-                    and node.node_tree is not None
-                    and node.node_tree.name == CONSTANTS.COA_NODE_GROUP_NAME
-                ):
-                    coa_material_node = node
-                    break
-        if coa_material_node != None:
-            alpha_input = coa_material_node.inputs.get("Alpha")
-            if alpha_input is not None and alpha_input.default_value != alpha:
-                alpha_input.default_value = alpha
+    """将 Alpha 应用到对象的 COA 材质节点。
+
+    返回 True 表示找到 COA 材质节点（值已应用或本就一致），
+    False 表示未找到（无材质/无 COA 节点），调用方不应缓存该值。
+    """
+    if obj.type != "MESH":
+        return False
+    if obj.active_material is None:
+        return False
+    coa_material_node = None
+    node_tree = obj.active_material.node_tree
+    if node_tree != None:
+        for node in node_tree.nodes:
+            if (
+                node.type == "GROUP"
+                and node.node_tree is not None
+                and node.node_tree.name == CONSTANTS.COA_NODE_GROUP_NAME
+            ):
+                coa_material_node = node
+                break
+    if coa_material_node is None:
+        return False
+    alpha_input = coa_material_node.inputs.get("Alpha")
+    if alpha_input is None:
+        return False
+    if alpha_input.default_value != alpha:
+        alpha_input.default_value = alpha
+    return True
 
 
 def get_clamped_slot_index(obj, obj_eval=None):

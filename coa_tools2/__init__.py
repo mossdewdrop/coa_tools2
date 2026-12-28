@@ -579,18 +579,29 @@ def update_properties(scene, depsgraph):
                         )
                     _slot_index_cache[cache_key] = slot_index
 
-            if obj_eval.coa_tools2.alpha != obj_eval.coa_tools2.alpha_last:
-                set_alpha(obj, context, obj_eval.coa_tools2.alpha)
-                obj.coa_tools2.alpha_last = obj_eval.coa_tools2.alpha
+            # NOTE: 必须与原始对象(obj)上的 *_last 缓存比较，而不是评估副本(obj_eval)上的。
+            # 评估副本中未参与动画的属性不会在每次 depsgraph 求值时刷新，
+            # *_last 会冻结在首次求值时的值。若动画值恰好回到该冻结值
+            # （例如 alpha 曲线回到 1.0），旧代码会误判为"无变化"而跳过
+            # 材质更新，导致视口播放与渲染显示上一帧的 alpha。
+            # 同时 set_alpha/set_modulate_color 返回是否成功应用，
+            # 只有在材质节点确实找到时才更新缓存，避免缓存与实际材质失步。
+            if obj_eval.coa_tools2.alpha != obj.coa_tools2.alpha_last:
+                if set_alpha(obj, context, obj_eval.coa_tools2.alpha):
+                    obj.coa_tools2.alpha_last = obj_eval.coa_tools2.alpha
 
             if (
                 obj_eval.coa_tools2.modulate_color
-                != obj_eval.coa_tools2.modulate_color_last
+                != obj.coa_tools2.modulate_color_last
             ):
-                set_modulate_color(obj, context, obj_eval.coa_tools2.modulate_color)
-                obj.coa_tools2.modulate_color_last = obj_eval.coa_tools2.modulate_color
+                if set_modulate_color(
+                    obj, context, obj_eval.coa_tools2.modulate_color
+                ):
+                    obj.coa_tools2.modulate_color_last = (
+                        obj_eval.coa_tools2.modulate_color
+                    )
 
-            if obj_eval.coa_tools2.z_value != obj_eval.coa_tools2.z_value_last:
+            if obj_eval.coa_tools2.z_value != obj.coa_tools2.z_value_last:
                 set_z_value(context, obj, obj_eval.coa_tools2.z_value)
                 obj.coa_tools2.z_value_last = obj_eval.coa_tools2.z_value
     finally:

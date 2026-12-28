@@ -1,8 +1,8 @@
 {
-    "last_check": "2026-10-13 23:10:31.445075",
+    "last_check": "2026-12-28 08:27:36.140232",
     "backup_date": "",
     "update_ready": true,
-    "ignore": false,
+    "ignore": true,
     "just_restored": false,
     "just_updated": false,
     "version_text": {
