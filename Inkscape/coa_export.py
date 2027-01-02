@@ -5,7 +5,7 @@ import os
 import re
 import json
 import uuid
-import filecmp
+import math
 import tempfile
 import subprocess
 import shutil
@@ -82,12 +82,9 @@ class BatchExportMetadata(inkex.EffectExtension):
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
-        try:
-            result = subprocess.run(
-                cmd, check=True, capture_output=True, text=True, startupinfo=startupinfo
-            )
-        except Exception:
-            return None
+        result = subprocess.run(
+            cmd, check=True, capture_output=True, text=True, startupinfo=startupinfo
+        )
 
         lookup = set(node_ids)
         results = {}
@@ -161,6 +158,29 @@ class BatchExportMetadata(inkex.EffectExtension):
             return bbox_attr()
         return bbox_attr
 
+    def inkscape_command(self, svg_path, *args):
+        inkscape_bin = self.find_inkscape_bin()
+        if os.name == 'nt':
+            com_path = os.path.join(os.path.dirname(inkscape_bin), 'inkscape.com')
+            if os.path.exists(com_path):
+                inkscape_bin = com_path
+        return [inkscape_bin, svg_path] + list(args)
+
+    def measured_bbox(self, svg_path, temp_svg_path, node_id, visual_bboxes):
+        """Measure the document Inkscape actually renders, not a transform we redraw."""
+        if visual_bboxes and node_id in visual_bboxes:
+            return visual_bboxes[node_id]
+        result = subprocess.run(
+            self.inkscape_command(temp_svg_path, '--query-all'),
+            check=True, capture_output=True, text=True,
+        )
+        for line in result.stdout.splitlines():
+            parts = line.split(',')
+            if len(parts) == 5 and parts[0].strip() == node_id:
+                values = [float(v) for v in parts[1:]]
+                return {'x': values[0], 'y': values[1], 'width': values[2], 'height': values[3]}
+        raise ValueError('Inkscape did not return a visual bbox for ' + node_id)
+
     def effect(self):
         # 1. 智能提取选中的元素或活动图层
         selected_elements = []
@@ -203,67 +223,20 @@ class BatchExportMetadata(inkex.EffectExtension):
         if not final_elements:
             raise inkex.AbortExtension("未找到任何支持导出的有效渲染对象。请先在画布中选中具体的图形，或在图层面板中选中一个图层（不要选中根画布目录）。")
 
+        # Page 1 is the SVG viewport. Other pages have their own coordinate
+        # origin and cannot be exported by --export-id as a page-local bitmap.
+        # Use explicit selection, not the first page, as the export contract.
+        pages = self.svg.namedview.findall('inkscape:page')
+        if len(pages) > 1:
+            raise inkex.AbortExtension('暂不支持多页 SVG，请先导出为单页文档。')
+
         # 翻转排序，使导出顺序从顶层到底层（与 Krita 的 layer-stack 顺序一致）
         final_elements.reverse()
 
-        # 3. 确定文档像素尺寸及用户单位到像素的缩放比
-        # inkex 的 viewbox_width/bbox 返回 SVG 用户单位（通常是 mm），
-        # 而 Krita/Blender 期望像素坐标系。使用 SVG 文档 width/height 属性
-        # 定义的像素尺寸作为依据（即 Inkscape 文档属性中设置的"宽度/高度"像素值）。
-        # self.px_per_uu = 文档像素宽度 / viewBox 用户单位宽度
-        doc_width_uu = self.svg.viewbox_width or 1000
-        doc_height_uu = self.svg.viewbox_height or 1000
-        _vp_w = self.svg.viewport_width if hasattr(self.svg, 'viewport_width') else self.svg.width
-        _vp_h = self.svg.viewport_height if hasattr(self.svg, 'viewport_height') else self.svg.height
-        doc_width_px = _vp_w.to_px() if hasattr(_vp_w, 'to_px') else float(_vp_w)
-        doc_height_px = _vp_h.to_px() if hasattr(_vp_h, 'to_px') else float(_vp_h)
-        self.px_per_uu = doc_width_px / doc_width_uu if doc_width_uu else 1.0
-
-        viewbox_width = doc_width_px
-        viewbox_height = doc_height_px
-
-        # viewBox/页面的原点偏移（转换为像素）
-        origin_x = (getattr(self.svg, 'viewbox_x', 0) or 0) * self.px_per_uu
-        origin_y = (getattr(self.svg, 'viewbox_y', 0) or 0) * self.px_per_uu
-
-        # 获取多页面支持列表 (Inkscape 1.2+)
-        pages = []
-        if hasattr(self.svg, 'get_pages'):
-            pages = self.svg.get_pages()
-
-        current_page_idx = 0
-        if pages:
-            # 通过计算选中元素的联合边界，寻找与之重合度最大的页面作为当前活动页面
-            bboxes = [self.get_safe_bbox(el) for el in final_elements]
-            bboxes = [b for b in bboxes if b is not None]
-            if bboxes:
-                elements_bbox = bboxes[0]
-                for b in bboxes[1:]:
-                    elements_bbox += b
-
-                max_overlap_area = -1
-                for idx, page in enumerate(pages):
-                    page_bbox_view = self.get_safe_bbox(page)
-                    if page_bbox_view is not None:
-                        overlap = page_bbox_view & elements_bbox
-                        if overlap is not None:
-                            overlap_area = overlap.width * overlap.height
-                            if overlap_area > max_overlap_area:
-                                max_overlap_area = overlap_area
-                                current_page_idx = idx
-
-            # 使用当前页面的尺寸（转换为像素，匹配 Krita 中 doc.width/height 的语义）
-            if hasattr(self.svg, 'get_page_bbox'):
-                try:
-                    page_bbox = self.svg.get_page_bbox(current_page_idx)
-                    if page_bbox is not None:
-                        viewbox_width = page_bbox.width * self.px_per_uu
-                        viewbox_height = page_bbox.height * self.px_per_uu
-                        # 页面在 SVG 根坐标系中的左上角偏移（转换为像素）
-                        origin_x = page_bbox.left * self.px_per_uu
-                        origin_y = page_bbox.top * self.px_per_uu
-                except IndexError:
-                    pass
+        dpi = int(self.options.dpi)
+        if not (1 <= dpi <= 1200):
+            raise inkex.AbortExtension('DPI 必须在 1 到 1200 之间。')
+        scale = dpi / 96.0
 
         # 4. 智能决定保存路径
         raw_path = self.options.export_path
@@ -272,7 +245,7 @@ class BatchExportMetadata(inkex.EffectExtension):
         if (raw_path == "~/" or not raw_path) and svg_file_path:
             export_path = os.path.dirname(svg_file_path)
         else:
-            export_path = os.path.expanduser(raw_path or "~/")
+            export_path = os.path.abspath(os.path.expanduser(raw_path or "~/"))
 
         if not os.path.exists(export_path):
             try:
@@ -299,10 +272,30 @@ class BatchExportMetadata(inkex.EffectExtension):
                 self.document.write(temp_svg)
                 temp_svg_path = temp_svg.name
 
-            # 批量查询 Inkscape 视觉边界框（与 --export-id 导出区域完全一致）
+            # 批量查询当前文档的视觉边界框。位置与 PNG 使用同一份文档、同一 DPI。
             node_ids = [node.get_id() for node in final_elements]
             visual_bboxes = self.query_visual_bboxes(temp_svg_path, node_ids)
+            if visual_bboxes is None:
+                raise inkex.AbortExtension('Inkscape 无法查询所选对象的视觉边界。')
+            # In this document the SVG viewport is measured in CSS px
+            # (96/inch), including unit-suffixed width and height.
+            viewport_w = float(self.svg.viewport_width)
+            viewport_h = float(self.svg.viewport_height)
+            if viewport_w <= 0 or viewport_h <= 0:
+                raise inkex.AbortExtension('无法读取 Inkscape 画布的视觉尺寸。')
+            page_w, page_h = viewport_w, viewport_h
+            output_w, output_h = page_w * scale, page_h * scale
+            # The stock COA importer puts PNG pixels, position and offset in
+            # one coordinate system. Export both the crop origin and page
+            # centre at the selected raster's scale; it needs no DPI logic.
+            offset_x, offset_y = -output_w / 2.0, output_h / 2.0
+            json_data['coordinate_space'] = 'export-pixel-top-left'
+            json_data['document_size'] = [output_w, output_h]
+            json_data['export_dpi'] = dpi
+            json_data['scale'] = scale
+            json_data['canvas_offset'] = [offset_x, offset_y]
 
+            # Every node is rasterised and checked against the same page frame.
             for i, node in enumerate(final_elements):
                 node_id = node.get_id()
                 
@@ -330,59 +323,47 @@ class BatchExportMetadata(inkex.EffectExtension):
                     self.alpha_fill_png(temp_path)
 
                     if self._images_match(temp_path, filepath):
-                        # 内容完全相同，复用已有文件，删除临时文件
+                        # Only an exact RGBA match may reuse an existing file.
+                        # Otherwise new JSON geometry could silently point at
+                        # a stale PNG from another DPI or an older drawing.
                         os.remove(temp_path)
                     else:
-                        # 内容不同，寻找下一个可用序号
+                        # 基础文件不同。在已有序号文件中继续查找完全相同的
+                        # 旧渲染并复用；只有内容全都不同时才新增文件。
                         counter = 1
                         while True:
                             dedup_name = f"{clean_name}_{counter}.{ext}"
                             dedup_path = os.path.join(sprites_dir, dedup_name)
                             if not os.path.exists(dedup_path):
+                                os.rename(temp_path, dedup_path)
+                                filename = dedup_name
+                                filepath = dedup_path
+                                break
+                            if self._images_match(temp_path, dedup_path):
+                                os.remove(temp_path)
+                                filename = dedup_name
+                                filepath = dedup_path
                                 break
                             counter += 1
-                        os.rename(temp_path, dedup_path)
-                        filename = dedup_name
-                        filepath = dedup_path
                 else:
                     # 无重名，正常导出
                     self.export_node(temp_svg_path, filepath, node_id)
                     self.alpha_fill_png(filepath)
 
-                # 使用 Inkscape 视觉边界框（与 --export-id 的导出裁剪区域完全一致）
-                # --query-all 返回的 x,y 是视觉边界框左上角在文档坐标系中的坐标，
-                # 单位为 SVG 用户单位（等同于 page px）。
-
-                # 对于 viewBox 起始于 (0,0) 的无页面情况，origin_x/origin_y 为 0，
-                # 直接取值即可。对于多页面场景，需减去页面偏移。
-                pos_x = 0.0
-                pos_y = 0.0
-                if visual_bboxes and node_id in visual_bboxes:
-                    vb = visual_bboxes[node_id]
-                    # Inkscape 以 SVG viewBox 原点为左上角。
-                    # 但在 Krita/COA Tools 中，position 以文档/page 左上角为原点。
-                    # 对于有页面偏移（origin_x/y ≠ 0）的情况，需要校正。
-                    pos_x = vb['x'] - origin_x
-                    pos_y = vb['y'] - origin_y
-                else:
-                    # 回退到 inkex 几何边界框（无描边补偿）
-                    bbox = self.get_safe_bbox(node)
-                    if bbox is not None:
-                        pos_x = bbox.left * self.px_per_uu - origin_x
-                        pos_y = bbox.top * self.px_per_uu - origin_y
-
-                # 偏移量基于 viewBox 尺寸（与 Krita 的 offset 基于 doc.width/height 一致）
-                offset_x = int(-viewbox_width / 2)
-                offset_y = int(viewbox_height / 2)
-
+                vb = self.measured_bbox(svg_file_path, temp_svg_path, node_id, visual_bboxes)
+                if not all(math.isfinite(vb[k]) for k in ('x', 'y', 'width', 'height')) or vb['width'] <= 0 or vb['height'] <= 0:
+                    raise ValueError(f'元素 {node_id} 的视觉边界无效: {vb}')
                 new_node = OrderedDict()
                 new_node["name"] = filename
                 new_node["type"] = "SPRITE"
                 new_node["node_path"] = filename
                 new_node["resource_path"] = f"sprites/{filename}"
                 new_node["pivot_offset"] = [0, 0]
+                # Inkscape --query-all returns CSS px. Scale that crop origin
+                # with the PNG so the stock importer anchors it against the
+                # actual exported page centre.
                 new_node["offset"] = [offset_x, offset_y]
-                new_node["position"] = [pos_x, pos_y]
+                new_node["position"] = [vb['x'] * scale, vb['y'] * scale]
                 new_node["rotation"] = 0
                 new_node["scale"] = [1, 1]
                 new_node["opacity"] = [0, 0]
@@ -394,6 +375,16 @@ class BatchExportMetadata(inkex.EffectExtension):
                 new_node["children"] = []
                 new_node["path"] = filename
 
+                from PIL import Image
+                with Image.open(filepath) as image:
+                    rendered_size = image.size
+                expected_size = [int(round(vb['width'] * scale)),
+                                 int(round(vb['height'] * scale))]
+                if any(abs(actual - expected) > 1 for actual, expected in zip(rendered_size, expected_size)):
+                    raise ValueError(f'元素 {node_id} 的 PNG 尺寸 {rendered_size} 与页面坐标不符: {expected_size}')
+                # Whole-pixel raster bounds can differ from the vector bbox by < 1px.
+                new_node["size"] = list(rendered_size)
+
                 json_data["nodes"].append(new_node)
 
             # 7. 写入 JSON 元数据文件
@@ -404,6 +395,11 @@ class BatchExportMetadata(inkex.EffectExtension):
         except Exception as e:
             raise inkex.AbortExtension(f"导出过程中发生错误: {e}")
         finally:
+            if 'temp_path' in locals() and temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
             if temp_svg_path and os.path.exists(temp_svg_path):
                 try:
                     os.remove(temp_svg_path)
@@ -411,117 +407,74 @@ class BatchExportMetadata(inkex.EffectExtension):
                     pass
 
     def alpha_fill_png(self, filepath, threshold=10):
-        """
-        对导出的 PNG 图片执行透明区域颜色填充。
-        使用 BFS 洪泛算法，将透明像素的 RGB 填充为距离最近的非透明像素颜色，
-        同时保留原始 Alpha 通道值不变。
-
-        参考实现: img-alpha-fill/index.html
-        """
+        """Extend visible edge colours into the transparent halo; keep alpha exact."""
         try:
+            import numpy as np
             from PIL import Image
-        except ImportError:
-            inkex.errormsg(
-                "警告: 未找到 Pillow 库，无法执行透明区域颜色填充。\n"
-                "请运行: pip install Pillow\n"
-                "透明区域颜色填充功能将被跳过。"
-            )
+            with Image.open(filepath) as source:
+                original = source.convert('RGBA')
+        except (ImportError, OSError, ValueError):
             return
-
-        try:
-            img = Image.open(filepath).convert('RGBA')
-        except Exception:
+        rgba = np.array(original)
+        alpha_channel = original.getchannel('A')
+        mask = alpha_channel.point(lambda value: 255 if value >= threshold else 0)
+        mask_array = np.asarray(mask, dtype=bool)
+        # A full-size bounding box does not mean the layer is fully opaque:
+        # the visible silhouette can touch all four edges while transparent
+        # pixels remain inside it. Check the mask itself before returning.
+        if not mask_array.any() or mask_array.all():
             return
+        # Each pass expands the known region by its previous radius. Keep the
+        # colour and coverage arrays separate so transparent RGB cannot seed
+        # colour. NumPy does the 8-neighbour propagation in C; two passes
+        # reach distance 2, then 4, 8, ... until the margins are filled.
+        rgb = rgba[:, :, :3].copy()
+        rgb[~mask_array] = 0
+        covered = mask_array.copy()
+        height, width = mask_array.shape
 
-        width, height = img.size
-        pixels = img.load()
+        def shift_slices(size, offset):
+            # Overlap of a shifted axis; empty once the offset clears the array.
+            start = max(0, -offset)
+            stop = max(start, min(size, size - offset))
+            return slice(start, stop), slice(start + offset, stop + offset)
 
-        # 创建结果图像
-        result = Image.new('RGBA', (width, height))
-        result_pixels = result.load()
-
-        # 复制原始像素
-        for y in range(height):
-            for x in range(width):
-                result_pixels[x, y] = pixels[x, y]
-
-        # BFS 初始化: visited=1 表示不透明/已处理, visited=0 表示透明/未处理
-        visited = [[0] * width for _ in range(height)]
-        current_queue = []
-        next_queue = []
-
-        for y in range(height):
-            for x in range(width):
-                r, g, b, a = pixels[x, y]
-                if a >= threshold:
-                    visited[y][x] = 1
-                    current_queue.append((x, y))
-
-        total_pixels = width * height
-        if len(current_queue) == 0 or len(current_queue) == total_pixels:
-            # 无需处理
-            result.save(filepath, 'PNG')
-            img.close()
-            result.close()
-            return
-
-        # 4 方向 BFS 洪泛
-        offsets = [(0, -1), (0, 1), (-1, 0), (1, 0)]
-
-        while current_queue:
-            for x, y in current_queue:
-                r, g, b, _ = result_pixels[x, y]
-
-                for dx, dy in offsets:
-                    nx, ny = x + dx, y + dy
-
-                    if 0 <= nx < width and 0 <= ny < height and visited[ny][nx] == 0:
-                        result_pixels[nx, ny] = (r, g, b, 255)  # 临时置 Alpha 为 255 标记已处理
-                        visited[ny][nx] = 1
-                        next_queue.append((nx, ny))
-
-            current_queue = next_queue
-            next_queue = []
-
-        # 恢复原始 Alpha 通道
-        for y in range(height):
-            for x in range(width):
-                pr, pg, pb, _ = result_pixels[x, y]
-                _, _, _, oa = pixels[x, y]
-                result_pixels[x, y] = (pr, pg, pb, oa)
-
+        radius = 1
+        while not covered.all():
+            old_rgb = rgb.copy()
+            old_covered = covered.copy()
+            for dy, dx in ((-radius, 0), (radius, 0), (0, -radius), (0, radius),
+                           (-radius, -radius), (-radius, radius), (radius, -radius), (radius, radius)):
+                # Offset slices so out-of-range neighbours are simply unknown.
+                sy, ty = shift_slices(height, dy)
+                sx, tx = shift_slices(width, dx)
+                src_area = old_covered[sy, sx]
+                write = src_area & ~covered[ty, tx]
+                if write.any():
+                    rgb[ty, tx][write] = old_rgb[sy, sx][write]
+                    covered[ty, tx] |= write
+            radius *= 2
+            if radius > max(height, width):
+                break
+        result = Image.fromarray(rgb, 'RGB')
+        result.putalpha(alpha_channel)
         result.save(filepath, 'PNG')
-        img.close()
-        result.close()
 
-    def _images_match(self, path1, path2, hash_size=8, threshold=5):
-        """
-        通过感知哈希（phash）比较两张 PNG 是否视觉一致，忽略元数据差异。
+    def _images_match(self, path1, path2):
+        """Whether a new render is pixel-for-pixel identical to an old PNG.
 
-        使用 ImageHash 库的 phash 算法计算两张图片的感知哈希，
-        若汉明距离 <= threshold 则判定为视觉相同。
-
-        hash_size 控制 phash 精度（默认 8 → 64 bit hash）。
-        threshold 为汉明距离阈值，两张完全相同的图距离为 0。
+        Deduplication only skips replacing the original when both the size
+        and every RGBA sample match. A perceptual hash is not a safe reuse
+        test here: different DPI versions of a sprite can hash alike while
+        having different pixel dimensions and import geometry.
         """
         try:
-            import imagehash
             from PIL import Image
-            hash1 = imagehash.phash(Image.open(path1), hash_size=hash_size)
-            hash2 = imagehash.phash(Image.open(path2), hash_size=hash_size)
-            return (hash1 - hash2) <= threshold
-        except ImportError:
-            # ImageHash 不可用 → 回退到像素级比较
-            try:
-                from PIL import Image
-                img1 = Image.open(path1).convert('RGBA')
-                img2 = Image.open(path2).convert('RGBA')
-                if img1.size != img2.size:
+            with Image.open(path1) as first, Image.open(path2) as second:
+                if first.format != 'PNG' or second.format != 'PNG':
                     return False
-                return img1.tobytes() == img2.tobytes()
-            except ImportError:
-                # PIL 也不可用 → 回退到文件字节比较
-                return filecmp.cmp(path1, path2, shallow=False)
+                first, second = first.convert('RGBA'), second.convert('RGBA')
+                return first.size == second.size and first.tobytes() == second.tobytes()
         except Exception:
             return False
 
@@ -536,34 +489,10 @@ class BatchExportMetadata(inkex.EffectExtension):
         if self.options.overwrite:
             kwargs['export_overwrite'] = True
 
-        try:
-            inkscape(svg_file, **kwargs)
-        except (ProgramRunError, ImportError, AttributeError, TypeError, Exception):
-            inkscape_bin = self.find_inkscape_bin()
-            cmd = [
-                inkscape_bin,
-                svg_file,
-                f"--export-filename={filepath}",
-                f"--export-id={node_id}",
-                "--export-id-only",
-                "--export-type=png",
-                f"--export-dpi={self.options.dpi}",
-            ]
-            if self.options.overwrite:
-                cmd.append("--export-overwrite")
-
-            startupinfo = None
-            if os.name == 'nt':
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
-            try:
-                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo)
-            except Exception as ex:
-                err_msg = ""
-                if hasattr(ex, 'stderr') and ex.stderr:
-                    err_msg = f"\n详细错误信息: {ex.stderr.decode('utf-8', errors='ignore')}"
-                inkex.errormsg(f"导出元素 '{node_id}' 到 '{filepath}' 失败。{ex}{err_msg}")
+        # Let Inkscape resolve the install path, console binary, and argument
+        # quoting. A failed export must fail the extension, not continue with
+        # an old bitmap or a missing bitmap and a complete-looking JSON.
+        inkscape(svg_file, **kwargs)
 
 if __name__ == "__main__":
     BatchExportMetadata().run()
